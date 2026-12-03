@@ -409,6 +409,7 @@ fn build_sentencepiece(tj: &TokenizerJson) -> Result<SentencePieceBPE> {
         space_init: Vec::new(),
         ascii_init: [None; 128],
         added_matcher: None,
+        norm_added_matcher: None,
         split_bytes: [0; crate::bpe::sentencepiece::NUM_SPLIT_BYTES],
         split_safe: Vec::new(),
         cross_pieces: Vec::new(),
