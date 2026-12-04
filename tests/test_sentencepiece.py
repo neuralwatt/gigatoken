@@ -163,6 +163,33 @@ def test_prepend_replace_normalizer_matches_hf():
     _assert_parity(hf_tok, gigatoken_tok, _MATRIX_TEXTS)
 
 
+def test_many_normalized_added_tokens_long_input_matches_hf_and_is_linear():
+    """Ergo-style: Replace-only normalizer, no pre-tokenizer, and many
+    `normalized: true` added tokens, including ▁-run tokens that match every
+    run of spaces. The old normalized-added-token scan re-ran a `str::find`
+    per added token over the whole remaining text after every match, which
+    was quadratic on long indented input (minutes); one automaton search per
+    match keeps it linear and must not change the tokens."""
+    import time
+
+    hf_tok = HFTokenizer(BPE(_VOCAB, _MERGES, unk_token="<unk>", fuse_unk=True, byte_fallback=True))
+    hf_tok.normalizer = normalizers.Replace(" ", "▁")
+    runs = [AddedToken(" " * n, normalized=True, special=False) for n in range(2, 32)]
+    markers = [AddedToken(f"<m{i}>", normalized=True, special=False) for i in range(120)]
+    hf_tok.add_tokens(runs + markers)
+    hf_tok.add_tokens([AddedToken("<s>", normalized=False, special=True)])
+    gigatoken_tok = Tokenizer(hf_tok)
+
+    line = "    Hi  Hi<m3>   Hi <m77>\tHi▁▁Hi  \n"
+    long_text = line * 20_000  # ~700k chars, ~180k added-token matches
+    _assert_parity(hf_tok, gigatoken_tok, _MATRIX_TEXTS + [line, "  <m0>  ", "<m119>" * 50])
+    start = time.perf_counter()
+    got = list(gigatoken_tok.encode(long_text))
+    elapsed = time.perf_counter() - start
+    assert got == hf_tok.encode(long_text, add_special_tokens=False).ids
+    assert elapsed < 5.0, f"normalized added-token scan looks superlinear: {elapsed:.1f}s"
+
+
 def test_boundary_crossing_pieces_match_hf():
     """gemma-3/4 style: Replace-only normalizer, Split-on-space
     (MergedWithPrevious) pre-tokenizer, and vocab pieces that cross word-unit

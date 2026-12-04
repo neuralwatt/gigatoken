@@ -275,6 +275,10 @@ pub struct SentencePieceBPE {
     /// repeated `str::find` per token costs ~8% of encode on long inputs.
     /// Set by `finalize_speed_paths`.
     pub(crate) added_matcher: Option<aho_corasick::AhoCorasick>,
+    /// Leftmost-longest automaton over `norm_added_tokens` contents (pattern
+    /// index == `norm_added_tokens` index), searched in normalizer output.
+    /// Set by `finalize_speed_paths`.
+    pub(crate) norm_added_matcher: Option<aho_corasick::AhoCorasick>,
     /// Frequent ASCII punctuation to split units *before* (0 = unused slot):
     /// units like "▁word," otherwise explode the distinct-unit space (and
     /// the pretoken cache) with word×punctuation combinations. Set by
@@ -440,6 +444,15 @@ impl SentencePieceBPE {
                 .kind(Some(aho_corasick::AhoCorasickKind::DFA))
                 .build(self.added_tokens.iter().map(|t| t.content.as_bytes()))
                 .expect("added-token automaton")
+        });
+        // Same for `normalized: true` added tokens, whose contents were
+        // normalized at load and are matched in the normalizer output.
+        self.norm_added_matcher = (!self.norm_added_tokens.is_empty()).then(|| {
+            aho_corasick::AhoCorasick::builder()
+                .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+                .kind(Some(aho_corasick::AhoCorasickKind::DFA))
+                .build(self.norm_added_tokens.iter().map(|t| t.content.as_bytes()))
+                .expect("normalized added-token automaton")
         });
 
         self.cross_pieces = Vec::new();
@@ -976,30 +989,6 @@ pub struct Encoder<'a> {
     state: EncodeState,
 }
 
-/// Leftmost match of any spec's content in `text`; ties go to the longest
-/// content, like HF's aho-corasick LeftmostLongest added-token matching.
-fn find_added_token<'s>(
-    specs: &'s [AddedTokenSpec],
-    text: &str,
-) -> Option<(usize, &'s AddedTokenSpec)> {
-    let mut best: Option<(usize, &AddedTokenSpec)> = None;
-    for spec in specs {
-        if let Some(pos) = text.find(spec.content.as_str()) {
-            let better = match best {
-                None => true,
-                Some((best_pos, best_spec)) => {
-                    pos < best_pos
-                        || (pos == best_pos && spec.content.len() > best_spec.content.len())
-                }
-            };
-            if better {
-                best = Some((pos, spec));
-            }
-        }
-    }
-    best
-}
-
 impl<'a> Encoder<'a> {
     /// Encode raw (un-normalized) text with added-token splitting.
     pub fn encode_raw(&mut self, input: &str) -> Vec<TokenId> {
@@ -1149,30 +1138,47 @@ impl SentencePieceBPE {
             return;
         }
 
-        let mut remaining: &str = &normed;
+        // One automaton search per match, each resuming at the cursor, instead
+        // of a `str::find` per added token over the whole remaining text after
+        // every match. The old scan was O(matches x tokens x text): quadratic
+        // when matches are frequent, e.g. `▁▁`-run added tokens against
+        // indented code. Leftmost-longest keeps its semantics (earliest
+        // match, longest on a tie, first-listed among equal contents), and
+        // resuming at the cursor keeps lstrip/rstrip trimming identical.
+        let matcher = self
+            .norm_added_matcher
+            .as_ref()
+            .expect("norm_added_matcher is built whenever norm_added_tokens is non-empty");
+        let normed: &str = &normed;
+        let len = normed.len();
+        let mut cursor = 0usize;
         let mut first = first_chunk;
-        while !remaining.is_empty() {
-            match find_added_token(&self.norm_added_tokens, remaining) {
-                Some((pos, spec)) => {
+        while cursor < len {
+            let input = aho_corasick::Input::new(normed.as_bytes()).span(cursor..len);
+            match matcher.find(input) {
+                Some(m) => {
+                    let spec = &self.norm_added_tokens[m.pattern().as_usize()];
+                    let before = &normed[cursor..m.start()];
                     let part = if spec.lstrip {
-                        remaining[..pos].trim_end()
+                        before.trim_end()
                     } else {
-                        &remaining[..pos]
+                        before
                     };
                     if !part.is_empty() {
                         let final_text = self.apply_metaspace(Cow::Borrowed(part), first);
                         self.encode_normalized_cb(state, &final_text, f);
                     }
                     f(&[spec.id]);
-                    let mut rest = &remaining[pos + spec.content.len()..];
+                    let mut next = m.end();
                     if spec.rstrip {
-                        rest = rest.trim_start();
+                        let rest = &normed[next..];
+                        next += rest.len() - rest.trim_start().len();
                     }
-                    remaining = rest;
+                    cursor = next;
                     first = false;
                 }
                 None => {
-                    let final_text = self.apply_metaspace(Cow::Borrowed(remaining), first);
+                    let final_text = self.apply_metaspace(Cow::Borrowed(&normed[cursor..]), first);
                     self.encode_normalized_cb(state, &final_text, f);
                     break;
                 }
