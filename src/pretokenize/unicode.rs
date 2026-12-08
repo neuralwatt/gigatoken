@@ -242,9 +242,12 @@ pub(crate) fn ds_class_of(cp: u32) -> DsCharClass {
 // The DeepSeek Split regexes must use the same Unicode version as their
 // serving implementation. Keep a separate table so this does not change
 // the ICU properties used by Qwen3.5 or the other pretokenizers.
+const _: () = {
+    let (major, minor, patch) = unicode_general_category::UNICODE_VERSION;
+    assert!(major == 16 && minor == 0 && patch == 0, "DeepSeek needs Unicode 16.0.0");
+};
 static DEEPSEEK_UNICODE16_TABLE: std::sync::LazyLock<Box<[u8]>> = std::sync::LazyLock::new(|| {
     use unicode_general_category::{GeneralCategory as Gc, get_general_category};
-    assert_eq!(unicode_general_category::UNICODE_VERSION, (16, 0, 0));
     let classes: Vec<u8> = (0..0x110000)
         .map(|cp| {
             let Some(c) = char::from_u32(cp) else {
