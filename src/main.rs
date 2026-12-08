@@ -1,4 +1,3 @@
-#![feature(portable_simd)]
 
 mod bpe;
 mod bpe_train;

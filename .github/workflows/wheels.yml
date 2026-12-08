@@ -38,7 +38,7 @@ jobs:
         uses: PyO3/maturin-action@3e2bdf6ba6453a61e649744019b8a2d906c7eb38 # v1.51.0
         with:
           maturin-version: v1.14.1
-          rust-toolchain: nightly
+          rust-toolchain: "1.95.0"
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
           args: --release --locked --out dist --compatibility pypi
@@ -61,7 +61,7 @@ jobs:
         with:
           command: sdist
           maturin-version: v1.14.1
-          rust-toolchain: nightly
+          rust-toolchain: "1.95.0"
           args: --out dist
 
       - name: Upload sdist
