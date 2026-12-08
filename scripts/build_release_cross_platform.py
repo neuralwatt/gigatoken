@@ -182,7 +182,7 @@ def build_windows_wheels() -> None:
 def build_linux_wheel(architecture: str, target: str) -> None:
     docker_platform = {"x86_64": "linux/amd64", "aarch64": "linux/arm64"}[architecture]
     container_command = (
-        f"rustup toolchain install nightly --profile minimal && maturin build --release --locked --target {target} --manylinux 2014 --target-dir /tmp/gigatoken-target --out /out"
+        f"rustup toolchain install 1.95.0 --profile minimal && maturin build --release --locked --target {target} --manylinux 2014 --target-dir /tmp/gigatoken-target --out /out"
     )
     run(
         [

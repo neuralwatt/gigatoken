@@ -105,8 +105,6 @@ impl PrecompiledCharsmap {
     /// one ASCII margin byte on each side, which non-ASCII prepend/combining
     /// characters can absorb into their cluster.
     pub(crate) fn normalize_into(&self, input: &str, out: &mut String) {
-        use std::simd::prelude::*;
-
         if !self.fast_scan {
             out.push_str(&self.pre.normalize_string(input));
             return;
@@ -118,9 +116,7 @@ impl PrecompiledCharsmap {
             let mut j = i;
             'scan: {
                 while j + 16 <= bytes.len() {
-                    let v = u8x16::from_slice(&bytes[j..]);
-                    let attention = v.simd_ge(u8x16::splat(0x7F)) | v.simd_lt(u8x16::splat(0x20));
-                    let m = attention.to_bitmask();
+                    let m = attention_16(&bytes[j..]);
                     if m != 0 {
                         j += m.trailing_zeros() as usize;
                         break 'scan;
@@ -1260,34 +1256,18 @@ impl SentencePieceBPE {
         virtual_prefix: bool,
         f: &mut F,
     ) {
-        use std::simd::prelude::*;
-
         let every_mark = self.word_split == WordSplit::EveryMark;
         let mut unit_start = 0usize;
         let mut last_mark_end = usize::MAX;
         let mut first_unit = true;
 
-        let splats = self.split_bytes.map(u8x16::splat);
-
         let mut block = 0usize;
         while block < bytes.len() {
             let mut mask: u32;
             if block + 32 <= bytes.len() {
-                let lo = u8x16::from_slice(&bytes[block..]);
-                let hi = u8x16::from_slice(&bytes[block + 16..]);
-                let mut m_lo = lo.simd_eq(u8x16::splat(0xE2));
-                let mut m_hi = hi.simd_eq(u8x16::splat(0xE2));
-                if RAW {
-                    m_lo |= lo.simd_eq(u8x16::splat(b' '));
-                    m_hi |= hi.simd_eq(u8x16::splat(b' '));
-                }
-                // Split-punct candidates (unused slots are 0x00 splats; NUL
-                // bytes then take the punct path and split_safe[0] is empty).
-                for splat in splats {
-                    m_lo |= lo.simd_eq(splat);
-                    m_hi |= hi.simd_eq(splat);
-                }
-                mask = (m_lo.to_bitmask() as u32) | ((m_hi.to_bitmask() as u32) << 16);
+                // Split-punct candidates (unused slots are 0x00; NUL bytes
+                // then take the punct path and split_safe[0] is empty).
+                mask = mark_candidates_32::<RAW>(&bytes[block..], &self.split_bytes);
             } else {
                 mask = 0;
                 for (i, &b) in bytes[block..].iter().enumerate() {
@@ -1620,4 +1600,76 @@ mod tests {
         let limit = budgeted.budget + budgeted.max_encoding * 4;
         assert!(used <= limit + 4096, "estimate {used} exceeds budget {limit}");
     }
+}
+
+/// Bit `i` set where `bytes[i]` is non-ASCII, a control char or DEL, for the
+/// first 16 bytes.
+#[inline(always)]
+fn attention_16(bytes: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        assert!(bytes.len() >= 16);
+        // SAFETY: SSE2 is baseline on x86_64; the load reads 16 checked bytes.
+        unsafe {
+            let v = _mm_loadu_si128(bytes.as_ptr().cast());
+            // As i8, bytes >= 0x80 are negative, so one signed `< 0x20`
+            // catches both non-ASCII and control chars.
+            let m = _mm_or_si128(
+                _mm_cmplt_epi8(v, _mm_set1_epi8(0x20)),
+                _mm_cmpeq_epi8(v, _mm_set1_epi8(0x7F)),
+            );
+            _mm_movemask_epi8(m) as u32
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        byte_mask::<16>(bytes, |b| !(0x20..0x7F).contains(&b))
+    }
+}
+
+/// Bit `i` set where `bytes[i]` may start a mark: 0xE2 (▁), a space when
+/// `RAW`, or a split byte, for the first 32 bytes.
+#[inline(always)]
+fn mark_candidates_32<const RAW: bool>(bytes: &[u8], split: &[u8; NUM_SPLIT_BYTES]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        assert!(bytes.len() >= 32);
+        // SAFETY: SSE2 is baseline on x86_64; the loads read 32 checked bytes.
+        unsafe {
+            let lo = _mm_loadu_si128(bytes.as_ptr().cast());
+            let hi = _mm_loadu_si128(bytes.as_ptr().add(16).cast());
+            let eq = |v, b: u8| _mm_cmpeq_epi8(v, _mm_set1_epi8(b as i8));
+            let mut m_lo = eq(lo, 0xE2);
+            let mut m_hi = eq(hi, 0xE2);
+            if RAW {
+                m_lo = _mm_or_si128(m_lo, eq(lo, b' '));
+                m_hi = _mm_or_si128(m_hi, eq(hi, b' '));
+            }
+            for &s in split {
+                m_lo = _mm_or_si128(m_lo, eq(lo, s));
+                m_hi = _mm_or_si128(m_hi, eq(hi, s));
+            }
+            (_mm_movemask_epi8(m_lo) as u32) | ((_mm_movemask_epi8(m_hi) as u32) << 16)
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        byte_mask::<32>(bytes, |b| {
+            b == 0xE2 || (RAW && b == b' ') || split.iter().any(|&s| b == s)
+        })
+    }
+}
+
+/// Bit `i` set where `pred(bytes[i])`, for the first `N` bytes.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn byte_mask<const N: usize>(bytes: &[u8], pred: impl Fn(u8) -> bool) -> u32 {
+    let chunk: &[u8; N] = bytes[..N].try_into().unwrap();
+    let mut m = 0u32;
+    for (i, &b) in chunk.iter().enumerate() {
+        m |= (pred(b) as u32) << i;
+    }
+    m
 }

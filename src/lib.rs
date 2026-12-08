@@ -1,4 +1,3 @@
-#![feature(portable_simd)]
 
 pub(crate) mod batch;
 pub(crate) mod bindings;
